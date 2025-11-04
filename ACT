@@ -1,0 +1,199 @@
+## ======================================================================================
+##  PSADT: Remove any app beginning with "ACT" by Swiftpage (handles MSI/InstallShield)
+## ======================================================================================
+
+[CmdletBinding()]
+param(
+    [switch]$DeployModeInteractive,
+    [switch]$DeployModeSilent,
+    [switch]$DeployModeNonInteractive
+)
+
+Import-Module "$PSScriptRoot\AppDeployToolkit\AppDeployToolkitMain.ps1"
+
+## --------------------------
+## Config / helpers
+## --------------------------
+$VendorRegex      = '^(?i)Swiftpage'       # publisher filter
+$NameRegex        = '^(?i)ACT'             # display name starts with ACT
+$LogRoot          = Join-Path $env:ProgramData 'PSAppDeployToolkit\Logs'
+$ReinstallerPath  = Join-Path $PSScriptRoot 'ACT_Reinstall.exe'   # optional, same-version setup
+$MSILogSwitches   = '/qn /norestart'
+$ProcNamesToKill  = @('Act', 'ActSage.exe', 'Act!.exe', 'ActDiag', 'ActScheduler')
+$SvcNamesToStop   = @('Act! Scheduler','SQLBrowser','SQLWriter')  # generic
+$SvcNamePatterns  = @('.*ACT7.*','.*ACT!.*')                      # pattern match for SQL named instance
+
+Function Get-ActTargets {
+    $paths = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+    )
+    $items = foreach ($p in $paths) {
+        if (Test-Path $p) {
+            Get-ChildItem $p | ForEach-Object {
+                try {
+                    $props = Get-ItemProperty $_.PsPath
+                    if ($props.DisplayName -and ($props.DisplayName -match $NameRegex) -and ($props.Publisher -match $VendorRegex)) {
+                        [PSCustomObject]@{
+                            KeyPath             = $_.PsPath
+                            DisplayName         = $props.DisplayName
+                            Publisher           = $props.Publisher
+                            DisplayVersion      = $props.DisplayVersion
+                            UninstallString     = $props.UninstallString
+                            QuietUninstallString= $props.QuietUninstallString
+                            WindowsInstaller    = $props.WindowsInstaller
+                        }
+                    }
+                } catch {}
+            }
+        }
+    }
+    # dedupe by DisplayName + Version
+    $items | Sort-Object DisplayName, DisplayVersion -Unique
+}
+
+Function Get-MSIProductCodeFromString([string]$s) {
+    if (-not $s) { return $null }
+    $m = [regex]::Match($s, '\{[0-9A-Fa-f\-]{36}\}')
+    if ($m.Success) { return $m.Value } else { return $null }
+}
+
+Function Stop-ActThings {
+    Write-Log -Message "Stopping Act!/SQL related processes and services..." -Severity 1
+
+    # Kill processes
+    foreach ($p in $ProcNamesToKill) {
+        Try {
+            Stop-Process -Name $p -Force -ErrorAction SilentlyContinue
+        } Catch {}
+    }
+
+    # Stop explicit service names if they exist
+    foreach ($svc in $SvcNamesToStop) {
+        if (Get-Service -Name $svc -ErrorAction SilentlyContinue) {
+            Try { Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue } Catch {}
+        }
+    }
+
+    # Pattern match services (e.g., SQL Server (ACT7))
+    Get-Service | Where-Object {
+        $name = $_.Name + ' ' + $_.DisplayName
+        $SvcNamePatterns | ForEach-Object { if ($name -match $_) { $_ } }
+    } | ForEach-Object {
+        Try { Stop-Service -Name $_.Name -Force -ErrorAction SilentlyContinue } Catch {}
+    }
+}
+
+Function Try-RepairInstallShieldCache {
+    param([string]$DisplayName)
+    if (Test-Path $ReinstallerPath) {
+        Write-Log -Message "Attempting InstallShield cache repair for '$DisplayName' using $ReinstallerPath ..." -Severity 2
+        # InstallShield silent wrapper; most ACT installers accept /s and pass MSI args via /v
+        # First try a silent REPAIR to rebuild cache; if not supported, a silent install over top works too.
+        $code = Execute-Process -Path $ReinstallerPath -Parameters '/s /v"/qn REINSTALLMODE=amus REINSTALL=ALL"' -WindowStyle Hidden -PassThru
+        if ($code -eq 0) {
+            Write-Log -Message "Repair/overinstall completed for '$DisplayName'." -Severity 1
+            return $true
+        } else {
+            Write-Log -Message "Repair attempt returned code $code for '$DisplayName'." -Severity 2
+        }
+    } else {
+        Write-Log -Message "No reinstaller found at $ReinstallerPath; skipping cache repair for '$DisplayName'." -Severity 2
+    }
+    return $false
+}
+
+## --------------------------
+## Execution
+## --------------------------
+Try {
+    Show-InstallationProgress -StatusMessage 'Preparing Act! removal...'
+    Stop-ActThings
+
+    $targets = Get-ActTargets
+    if (-not $targets) {
+        Write-Log -Message "No matching ACT (Swiftpage) applications found." -Severity 1
+        Exit-Script -ExitCode 0
+    }
+
+    Write-Log -Message "Found $($targets.Count) target(s): $($targets.DisplayName -join ', ')" -Severity 1
+
+    foreach ($t in $targets) {
+        Show-InstallationProgress -StatusMessage "Removing $($t.DisplayName) ..."
+        Write-Log -Message "==== Processing: $($t.DisplayName) v$($t.DisplayVersion) ====" -Severity 1
+
+        $usedMethod = $null
+        $rc = $null
+
+        # Prefer QuietUninstallString if present
+        if ($t.QuietUninstallString) {
+            $usedMethod = "QuietUninstallString"
+            $rc = Execute-Process -Path 'cmd.exe' -Parameters "/c `"$($t.QuietUninstallString)`"" -WindowStyle Hidden -PassThru
+        }
+        else {
+            # If MSI registered, use ProductCode
+            $guid = $null
+            if ($t.WindowsInstaller -eq 1) {
+                $guid = Get-MSIProductCodeFromString $t.UninstallString
+            }
+            if (-not $guid) { $guid = Get-MSIProductCodeFromString $t.UninstallString }
+
+            if ($guid) {
+                $usedMethod = "MSI ($guid)"
+                $rc = Execute-MSI -Action Uninstall -Path $guid -Parameters $MSILogSwitches -PassThru
+            }
+            elseif ($t.UninstallString) {
+                # Raw uninstall string (InstallShield setup.exe or custom)
+                $usedMethod = "UninstallString"
+                $rc = Execute-Process -Path 'cmd.exe' -Parameters "/c `"$($t.UninstallString)`"" -WindowStyle Hidden -PassThru
+            }
+        }
+
+        if ($rc -eq 0) {
+            Write-Log -Message "Uninstall succeeded for '$($t.DisplayName)' via $usedMethod." -Severity 1
+            continue
+        }
+
+        Write-Log -Message "Primary uninstall failed for '$($t.DisplayName)' via $usedMethod with code $rc." -Severity 2
+
+        # If it looks like a broken InstallShield case, try to repair cache then uninstall MSI by GUID if we have one
+        $repairAttempted = $false
+        if ($t.UninstallString -and ($t.UninstallString -match '(?i)setup\.exe|InstallShield')) {
+            $repairAttempted = Try-RepairInstallShieldCache -DisplayName $t.DisplayName
+            if ($repairAttempted) {
+                # Try again, prefer MSI if we can extract GUID after repair
+                $guid2 = Get-MSIProductCodeFromString $t.UninstallString
+                if ($guid2) {
+                    $rc = Execute-MSI -Action Uninstall -Path $guid2 -Parameters $MSILogSwitches -PassThru
+                } elseif ($t.QuietUninstallString) {
+                    $rc = Execute-Process -Path 'cmd.exe' -Parameters "/c `"$($t.QuietUninstallString)`"" -WindowStyle Hidden -PassThru
+                } elseif ($t.UninstallString) {
+                    $rc = Execute-Process -Path 'cmd.exe' -Parameters "/c `"$($t.UninstallString)`"" -WindowStyle Hidden -PassThru
+                }
+            }
+        }
+
+        if ($rc -eq 0) {
+            Write-Log -Message "Uninstall succeeded for '$($t.DisplayName)' after repair." -Severity 1
+        } else {
+            Write-Log -Message "Uninstall still failing for '$($t.DisplayName)'. Leaving log evidence and continuing." -Severity 3
+        }
+    }
+
+    # Optional: residual cleanup (folders/shortcuts) — keep conservative
+    $pathsToRemove = @(
+        'C:\Program Files\ACT',
+        'C:\Program Files (x86)\ACT',
+        'C:\ProgramData\ACT'
+    )
+    foreach ($p in $pathsToRemove) {
+        if (Test-Path $p) { Remove-Folder -Path $p -Recurse -ContinueOnError }
+    }
+
+    Show-InstallationPrompt -Message "ACT (Swiftpage) removal process complete. Check logs for details." -Icon Information -ButtonRightText 'OK'
+    Exit-Script -ExitCode 0
+}
+Catch {
+    Write-Log -Message "Fatal error: $($_.Exception.Message)" -Severity 3
+    Exit-Script -ExitCode 1
+}
